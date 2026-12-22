@@ -1,16 +1,43 @@
+import java.io.Console;
+import java.io.IOException;
+import java.io.PrintStream;
 import java.math.BigDecimal;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
 import java.sql.Date;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Types;
 import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /** Runs read-only queries against an Oracle database from the command line. */
 public class JdbcQuery {
 
     private static final int MAX_CELL_WIDTH = 100;
+
+    private static final String CONNECT_TIMEOUT_MILLIS = "15000";
+
+    private static final String USAGE = String.join(System.lineSeparator(),
+            "Usage: java -jar jdbc-query.jar (-e <sql> | -f <file>) [options]",
+            "  -e <sql>          query to run",
+            "  -f <file>         file of queries, each ending with ; at the end of a line",
+            "  --param <value>   value for the next ?, repeatable; prefix with int:, dec:,",
+            "                    date: (yyyy-mm-dd) or str: to set the type",
+            "  --max-rows <n>    rows to print per query, 0 for all (default 100)",
+            "  --timeout <sec>   query timeout, 0 for none (default 60)",
+            "Environment: DB_URL, DB_USER, DB_PASSWORD (prompted for if unset)");
 
     private static final Pattern QUERY_START =
             Pattern.compile("(SELECT|WITH)\\b.*", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
@@ -28,6 +55,154 @@ public class JdbcQuery {
         List<String> params = new ArrayList<>();
         int maxRows = 100;
         int timeoutSeconds = 60;
+    }
+
+    public static void main(String[] args) {
+        System.exit(run(args, System.getenv(), JdbcQuery::promptForPassword, System.out, System.err));
+    }
+
+    private static char[] promptForPassword() {
+        Console console = System.console();
+        return console == null ? null : console.readPassword("Password: ");
+    }
+
+    /** Runs the tool and returns its exit code. The prompt returns null if there is no terminal. */
+    static int run(String[] args, Map<String, String> env, Supplier<char[]> passwordPrompt,
+            PrintStream out, PrintStream err) {
+        try {
+            Options options = parseArgs(args);
+            List<String> statements = readStatements(options);
+            List<Object> params = new ArrayList<>();
+            for (String raw : options.params) {
+                params.add(parseParam(raw));
+            }
+            String url = requireSetting(env, "DB_URL");
+            Properties properties = new Properties();
+            properties.setProperty("user", requireSetting(env, "DB_USER"));
+            properties.setProperty("password", readPassword(env, passwordPrompt));
+            properties.setProperty("oracle.net.CONNECT_TIMEOUT", CONNECT_TIMEOUT_MILLIS);
+            try (Connection connection = DriverManager.getConnection(url, properties)) {
+                runReadOnly(connection, statements, params, options, out);
+            }
+            return 0;
+        } catch (UsageException e) {
+            err.println(e.getMessage());
+            err.println(USAGE);
+            return 2;
+        } catch (SQLException e) {
+            err.println(e.getMessage());
+            return 1;
+        }
+    }
+
+    private static List<String> readStatements(Options options) {
+        String text = options.sql;
+        String source = "-e";
+        if (options.file != null) {
+            source = options.file.toString();
+            try {
+                text = Files.readString(options.file);
+            } catch (IOException e) {
+                throw new UsageException("Cannot read " + source + " as UTF-8 text: " + e);
+            }
+        }
+        List<String> statements = splitStatements(text);
+        if (statements.isEmpty()) {
+            throw new UsageException("No query found in " + source);
+        }
+        for (String statement : statements) {
+            if (!isQuery(statement)) {
+                throw new UsageException("Only SELECT and WITH queries are allowed: "
+                        + statement.lines().findFirst().orElse(""));
+            }
+        }
+        if (statements.size() > 1 && !options.params.isEmpty()) {
+            throw new UsageException("--param works only with a single query");
+        }
+        return statements;
+    }
+
+    private static String requireSetting(Map<String, String> env, String name) {
+        String value = env.get(name);
+        if (value == null || value.isBlank()) {
+            throw new UsageException("Set the " + name + " environment variable");
+        }
+        return value;
+    }
+
+    private static String readPassword(Map<String, String> env, Supplier<char[]> passwordPrompt) {
+        String password = env.get("DB_PASSWORD");
+        if (password != null) {
+            return password;
+        }
+        char[] typed = passwordPrompt.get();
+        if (typed == null) {
+            throw new UsageException("Set DB_PASSWORD, or run from a terminal to be prompted for it");
+        }
+        return new String(typed);
+    }
+
+    private static void runReadOnly(Connection connection, List<String> statements,
+            List<Object> params, Options options, PrintStream out) throws SQLException {
+        connection.setAutoCommit(false);
+        try {
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("SET TRANSACTION READ ONLY");
+            }
+            for (String sql : statements) {
+                runQuery(connection, sql, params, options, out);
+            }
+        } finally {
+            // Oracle commits on close, so end the transaction explicitly.
+            connection.rollback();
+        }
+    }
+
+    private static void runQuery(Connection connection, String sql, List<Object> params,
+            Options options, PrintStream out) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setQueryTimeout(options.timeoutSeconds);
+            for (int i = 0; i < params.size(); i++) {
+                statement.setObject(i + 1, params.get(i));
+            }
+            long start = System.nanoTime();
+            try (ResultSet result = statement.executeQuery()) {
+                long executed = System.nanoTime();
+                ResultSetMetaData metaData = result.getMetaData();
+                List<String> headers = new ArrayList<>();
+                for (int i = 1; i <= metaData.getColumnCount(); i++) {
+                    headers.add(metaData.getColumnLabel(i));
+                }
+                List<List<String>> rows = new ArrayList<>();
+                boolean more = false;
+                while (!more && result.next()) {
+                    if (options.maxRows > 0 && rows.size() == options.maxRows) {
+                        more = true;
+                    } else {
+                        rows.add(readRow(result, metaData));
+                    }
+                }
+                long fetched = System.nanoTime();
+                out.print(formatTable(headers, rows));
+                out.printf("%d %s, execute %d ms, fetch %d ms%s%n%n",
+                        rows.size(), rows.size() == 1 ? "row" : "rows",
+                        (executed - start) / 1_000_000, (fetched - executed) / 1_000_000,
+                        more ? ", more available" : "");
+            }
+        }
+    }
+
+    private static List<String> readRow(ResultSet result, ResultSetMetaData metaData)
+            throws SQLException {
+        List<String> row = new ArrayList<>();
+        for (int i = 1; i <= metaData.getColumnCount(); i++) {
+            if (metaData.getColumnType(i) == Types.BLOB) {
+                row.add(result.getObject(i) == null ? null : "<BLOB>");
+            } else {
+                row.add(result.getString(i));
+            }
+        }
+        return row;
     }
 
     static Options parseArgs(String[] args) {

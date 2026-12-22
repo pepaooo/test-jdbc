@@ -1,0 +1,132 @@
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.Map;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.oracle.OracleContainer;
+
+@Testcontainers(disabledWithoutDocker = true)
+class JdbcQueryIT {
+
+    @Container
+    static final OracleContainer ORACLE = new OracleContainer("gvenzl/oracle-free:slim-faststart");
+
+    @TempDir
+    Path dir;
+
+    private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+    private final ByteArrayOutputStream err = new ByteArrayOutputStream();
+
+    @BeforeAll
+    static void createTable() throws Exception {
+        try (Connection connection = DriverManager.getConnection(
+                    ORACLE.getJdbcUrl(), ORACLE.getUsername(), ORACLE.getPassword());
+                Statement statement = connection.createStatement()) {
+            statement.execute("create table t(id number, name varchar2(20))");
+            statement.execute("insert into t values (1, 'a')");
+            statement.execute("insert into t values (2, null)");
+            statement.execute("insert into t values (3, 'c')");
+            awaitReadableInReadOnlyTransaction(connection, statement);
+        }
+    }
+
+    /** Oracle raises ORA-01466 when a read-only transaction reads a table created moments ago. */
+    private static void awaitReadableInReadOnlyTransaction(Connection connection, Statement statement)
+            throws Exception {
+        connection.setAutoCommit(false);
+        for (int attempt = 1; ; attempt++) {
+            try {
+                statement.execute("set transaction read only");
+                statement.executeQuery("select id from t").close();
+                return;
+            } catch (SQLException e) {
+                if (e.getErrorCode() != 1466 || attempt == 40) {
+                    throw e;
+                }
+                Thread.sleep(250);
+            } finally {
+                connection.rollback();
+            }
+        }
+    }
+
+    private int run(String... args) {
+        Map<String, String> env = Map.of("DB_URL", ORACLE.getJdbcUrl(),
+                "DB_USER", ORACLE.getUsername(), "DB_PASSWORD", ORACLE.getPassword());
+        return JdbcQuery.run(args, env, () -> null, new PrintStream(out), new PrintStream(err));
+    }
+
+    private void assertPrints(String text, String... args) {
+        assertEquals(0, run(args), err.toString());
+        assertTrue(out.toString().contains(text), out.toString());
+    }
+
+    @Test
+    void runsQueryWithParam() {
+        assertPrints("1 row,", "-e", "select name from t where id = ?", "--param", "int:1");
+        assertEquals("a", out.toString().split("\\R")[2]);
+    }
+
+    @Test
+    void bindsDate() {
+        assertPrints("2026-01-31", "-e", "select to_char(?, 'YYYY-MM-DD') d from dual",
+                "--param", "date:2026-01-31");
+    }
+
+    @Test
+    void printsNull() {
+        assertPrints("NULL", "-e", "select name from t where id = 2");
+    }
+
+    @Test
+    void limitsRows() {
+        String sql = "select id from t order by id";
+        assertPrints("2 rows,", "-e", sql, "--max-rows", "2");
+        assertTrue(out.toString().contains("more available"), out.toString());
+        for (String limit : new String[] {"3", "0"}) {
+            out.reset();
+            assertPrints("3 rows,", "-e", sql, "--max-rows", limit);
+            assertFalse(out.toString().contains("more available"), out.toString());
+        }
+    }
+
+    @Test
+    void runsFileAndStopsAtError() throws IOException {
+        Path file = Files.writeString(dir.resolve("q.sql"),
+                "select 'first' a from dual;\nselect * from missing_table;\nselect 'third' a from dual;\n");
+        assertEquals(1, run("-f", file.toString()));
+        assertTrue(out.toString().contains("first"), out.toString());
+        assertTrue(err.toString().contains("ORA-00942"), err.toString());
+        assertFalse(out.toString().contains("third"), out.toString());
+    }
+
+    @Test
+    void transactionIsReadOnly() {
+        assertEquals(1, run("-e", "select id from t for update"));
+        assertTrue(err.toString().contains("ORA-01456"), err.toString());
+    }
+
+    @Test
+    void printsClob() {
+        assertPrints("hello", "-e", "select to_clob('hello') c from dual");
+    }
+
+    @Test
+    void printsBlobPlaceholder() {
+        assertPrints("<BLOB>", "-e", "select to_blob(hextoraw('00ff')) b from dual");
+    }
+}

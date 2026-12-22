@@ -1,13 +1,22 @@
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.PrintStream;
 import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Date;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -113,5 +122,73 @@ class JdbcQueryTest {
         assertEquals(4, lines.length);
         assertEquals("a b c", lines[2]);
         assertEquals("x".repeat(97) + "...", lines[3]);
+    }
+
+    private static final Map<String, String> UNREACHABLE = Map.of(
+            "DB_URL", "jdbc:oracle:thin:@//127.0.0.1:1/x", "DB_USER", "scott", "DB_PASSWORD", "s3cret-pw");
+
+    @TempDir
+    Path dir;
+
+    private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+    private final ByteArrayOutputStream err = new ByteArrayOutputStream();
+
+    private int run(Map<String, String> env, String... args) {
+        return JdbcQuery.run(args, env, () -> null, new PrintStream(out), new PrintStream(err));
+    }
+
+    private void assertErrContains(String text) {
+        assertTrue(err.toString().contains(text), err.toString());
+    }
+
+    @Test
+    void usageErrorsExit2() {
+        assertEquals(2, run(UNREACHABLE));
+        assertErrContains("Usage:");
+    }
+
+    @Test
+    void missingConnectionSettingsExit2() {
+        assertEquals(2, run(Map.of("DB_USER", "u", "DB_PASSWORD", "p"), "-e", "select 1 from dual"));
+        assertErrContains("DB_URL");
+        err.reset();
+        assertEquals(2, run(Map.of("DB_URL", "jdbc:x", "DB_PASSWORD", "p"), "-e", "select 1 from dual"));
+        assertErrContains("DB_USER");
+    }
+
+    @Test
+    void missingPasswordExit2() {
+        assertEquals(2, run(Map.of("DB_URL", "jdbc:x", "DB_USER", "u"), "-e", "select 1 from dual"));
+        assertErrContains("DB_PASSWORD");
+    }
+
+    @Test
+    void rejectsNonQueryBeforeConnecting() throws IOException {
+        Path file = Files.writeString(dir.resolve("q.sql"), "select 1 from dual;\ndelete from t;\n");
+        assertEquals(2, run(UNREACHABLE, "-f", file.toString()));
+        assertErrContains("Only SELECT");
+    }
+
+    @Test
+    void rejectsParamsWithSeveralQueries() {
+        assertEquals(2, run(UNREACHABLE, "-e", "select 1 from dual;\nselect ? from dual", "--param", "a"));
+        assertErrContains("--param");
+    }
+
+    @Test
+    void emptyOrMissingFileExit2() throws IOException {
+        Path empty = Files.writeString(dir.resolve("empty.sql"), "\n");
+        assertEquals(2, run(UNREACHABLE, "-f", empty.toString()));
+        assertErrContains("empty.sql");
+        assertEquals(2, run(UNREACHABLE, "-f", dir.resolve("missing.sql").toString()));
+        assertErrContains("missing.sql");
+    }
+
+    @Test
+    void unreachableDatabaseExit1() {
+        assertTimeout(Duration.ofSeconds(30),
+                () -> assertEquals(1, run(UNREACHABLE, "-e", "select 1 from dual")));
+        assertErrContains("ORA-");
+        assertFalse((out.toString() + err).contains("s3cret-pw"));
     }
 }
