@@ -22,6 +22,47 @@ java -jar jdbc-query.jar -e 'select * from emp where id = ?' --param int:42
 java -jar jdbc-query.jar -f queries.sql
 ```
 
+### Prompt
+
+Without `-e` or `-f`, it opens a prompt. You connect once and stay until you quit:
+
+```
+$ java -jar jdbc-query.jar
+Password:
+Connected as SCOTT. Type !help for help.
+sql> !tables
++-------+------+-------+
+| OWNER | NAME | TYPE  |
++-------+------+-------+
+| SCOTT | EMP  | TABLE |
++-------+------+-------+
+1 row, execute 9 ms, fetch 1 ms
+
+sql> select count(*) c
+  -> from emp;
++----+
+| C  |
++----+
+| 14 |
++----+
+1 row, execute 12 ms, fetch 1 ms
+
+sql> !quit
+```
+
+| Command | Meaning |
+|---|---|
+| `!tables` | Your tables and views, or the schemas you can read if you have none |
+| `!tables <schema>` | Another schema's tables and views |
+| `!help` | The commands |
+| `!quit`, `quit`, `exit` or Ctrl-D | Leave |
+
+Queries can span lines and end with `;`. The up arrow brings back earlier ones, which
+are forgotten when you quit. Ctrl-C cancels a running query. `?` values work only with
+`-e`.
+
+### One query or a file
+
 Keep the single quotes around `-e`, or the shell changes names like `v$session`.
 For SQL that contains quotes itself, `-f` is easier.
 
@@ -29,7 +70,7 @@ You are prompted for the password. To run without a terminal, set `DB_PASSWORD`.
 
 | Option | Meaning |
 |---|---|
-| `-e <sql>` / `-f <file>` | What to run; exactly one is required |
+| `-e <sql>` / `-f <file>` | What to run; without either, the prompt opens |
 | `--param <value>` | Value for the next `?`, repeatable, only with a single query |
 | `--max-rows <n>` | Rows to print per query; default 100, 0 for all |
 | `--timeout <sec>` | Time limit per query, fetching included; default 60, 0 for none |
