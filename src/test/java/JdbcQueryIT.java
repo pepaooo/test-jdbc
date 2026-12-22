@@ -1,5 +1,6 @@
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -13,6 +14,7 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -164,5 +166,32 @@ class JdbcQueryIT {
         assertEquals(1, run("-e", "select 1 a from dual;\nselect * from missing_table"));
         assertTrue(out.toString().contains("Query 1"), out.toString());
         assertTrue(err.toString().contains("Query 2"), err.toString());
+    }
+
+    @Test
+    void cancelStopsQuery() throws Exception {
+        JdbcQuery.Cancellation cancellation = new JdbcQuery.Cancellation();
+        JdbcQuery.Options options = new JdbcQuery.Options();
+        PrintStream print = new PrintStream(out);
+        try (Connection connection = DriverManager.getConnection(
+                ORACLE.getJdbcUrl(), ORACLE.getUsername(), ORACLE.getPassword())) {
+            Thread canceller = new Thread(() -> {
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                cancellation.cancel();
+            });
+            canceller.start();
+            SQLException e = assertTimeoutPreemptively(Duration.ofSeconds(10),
+                    () -> assertThrows(SQLException.class, () -> JdbcQuery.runReadOnly(connection,
+                            List.of("select count(*) from all_objects a, all_objects b, all_objects c"),
+                            List.of(), options, cancellation, print)));
+            canceller.join();
+            assertEquals("Cancelled", e.getMessage());
+            JdbcQuery.runReadOnly(connection, List.of("select 1 from dual"), List.of(), options, cancellation, print);
+            assertTrue(out.toString().contains("1 row,"), out.toString());
+        }
     }
 }

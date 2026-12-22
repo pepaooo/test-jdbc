@@ -67,6 +67,7 @@ public class JdbcQuery {
         List<String> params = new ArrayList<>();
         int maxRows = 100;
         int timeoutSeconds = 60;
+        boolean boxed;
     }
 
     public static void main(String[] args) {
@@ -176,6 +177,11 @@ public class JdbcQuery {
 
     static void runReadOnly(Connection connection, List<String> statements,
             List<Object> params, Options options, PrintStream out) throws SQLException {
+        runReadOnly(connection, statements, params, options, new Cancellation(), out);
+    }
+
+    static void runReadOnly(Connection connection, List<String> statements, List<Object> params,
+            Options options, Cancellation cancellation, PrintStream out) throws SQLException {
         connection.setAutoCommit(false);
         try {
             try (Statement statement = connection.createStatement()) {
@@ -187,7 +193,7 @@ public class JdbcQuery {
                     out.println(label);
                 }
                 try {
-                    runQuery(connection, statements.get(i), params, options, out);
+                    runQuery(connection, statements.get(i), params, options, cancellation, out);
                 } catch (SQLException e) {
                     throw label.isEmpty() ? e : new SQLException(label + ": " + e.getMessage(), e);
                 }
@@ -202,6 +208,36 @@ public class JdbcQuery {
         }
         // Oracle commits on close, so end the transaction explicitly.
         connection.rollback();
+    }
+
+    /** Lets another thread stop the running query. Does nothing when no query is running. */
+    static class Cancellation {
+        private Statement running;
+        private boolean cancelled;
+
+        private synchronized void start(Statement statement) {
+            running = statement;
+            cancelled = false;
+        }
+
+        private synchronized void finish() {
+            running = null;
+        }
+
+        private synchronized boolean isCancelled() {
+            return cancelled;
+        }
+
+        synchronized void cancel() {
+            if (running != null) {
+                cancelled = true;
+                try {
+                    running.cancel();
+                } catch (SQLException e) {
+                    // the query fails or finishes on its own
+                }
+            }
+        }
     }
 
     /**
@@ -248,23 +284,29 @@ public class JdbcQuery {
     }
 
     private static void runQuery(Connection connection, String sql, List<Object> params,
-            Options options, PrintStream out) throws SQLException {
+            Options options, Cancellation cancellation, PrintStream out) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(sql);
                 Deadline deadline = new Deadline(statement, options.timeoutSeconds)) {
+            cancellation.start(statement);
             try {
-                printResult(statement, params, options, deadline, out);
+                printResult(statement, params, options, deadline, cancellation, out);
             } catch (SQLException e) {
+                if (cancellation.isCancelled()) {
+                    throw new SQLException("Cancelled", e);
+                }
                 if (deadline.isExpired()) {
                     throw new SQLException("Stopped after " + options.timeoutSeconds
                             + " seconds; use --timeout to allow more", e);
                 }
                 throw e;
+            } finally {
+                cancellation.finish();
             }
         }
     }
 
     private static void printResult(PreparedStatement statement, List<Object> params,
-            Options options, Deadline deadline, PrintStream out) throws SQLException {
+            Options options, Deadline deadline, Cancellation cancellation, PrintStream out) throws SQLException {
         for (int i = 0; i < params.size(); i++) {
             statement.setObject(i + 1, params.get(i));
         }
@@ -279,8 +321,8 @@ public class JdbcQuery {
             List<List<String>> rows = new ArrayList<>();
             boolean more = false;
             while (!more && result.next()) {
-                if (deadline.isExpired()) {
-                    throw new SQLException("Timed out while fetching rows");
+                if (deadline.isExpired() || cancellation.isCancelled()) {
+                    throw new SQLException("Stopped while fetching rows");
                 }
                 if (options.maxRows > 0 && rows.size() == options.maxRows) {
                     more = true;
@@ -289,7 +331,7 @@ public class JdbcQuery {
                 }
             }
             long fetched = System.nanoTime();
-            out.print(formatTable(headers, rows));
+            out.print(options.boxed ? formatBoxed(headers, rows) : formatTable(headers, rows));
             out.printf("%d %s, execute %d ms, fetch %d ms%s%n%n",
                     rows.size(), rows.size() == 1 ? "row" : "rows",
                     (executed - start) / 1_000_000, (fetched - executed) / 1_000_000,
@@ -412,6 +454,23 @@ public class JdbcQuery {
     static List<String> splitStatements(String text) {
         List<String> statements = new ArrayList<>();
         int start = 0;
+        for (int terminator : findTerminators(text)) {
+            addStatement(statements, text.substring(start, terminator));
+            start = terminator + 1;
+        }
+        addStatement(statements, text.substring(start));
+        return statements;
+    }
+
+    /** Whether the text ends with the ';' of a finished statement. */
+    static boolean endsWithTerminator(String text) {
+        List<Integer> terminators = findTerminators(text);
+        return !terminators.isEmpty()
+                && text.substring(terminators.get(terminators.size() - 1) + 1).isBlank();
+    }
+
+    private static List<Integer> findTerminators(String text) {
+        List<Integer> terminators = new ArrayList<>();
         int i = 0;
         while (i < text.length()) {
             char c = text.charAt(i);
@@ -423,14 +482,12 @@ public class JdbcQuery {
                 i = endOf(text, "*/", i + 2);
             } else {
                 if (c == ';' && endsLine(text, i + 1)) {
-                    addStatement(statements, text.substring(start, i));
-                    start = i + 1;
+                    terminators.add(i);
                 }
                 i++;
             }
         }
-        addStatement(statements, text.substring(start));
-        return statements;
+        return terminators;
     }
 
     /** Position just after the next occurrence of token, or the end of the text. */
@@ -468,6 +525,14 @@ public class JdbcQuery {
     }
 
     static String formatTable(List<String> headers, List<List<String>> rows) {
+        return format(headers, rows, false);
+    }
+
+    static String formatBoxed(List<String> headers, List<List<String>> rows) {
+        return format(headers, rows, true);
+    }
+
+    private static String format(List<String> headers, List<List<String>> rows, boolean boxed) {
         List<List<String>> lines = new ArrayList<>();
         lines.add(toCells(headers));
         for (List<String> row : rows) {
@@ -483,17 +548,23 @@ public class JdbcQuery {
         for (int width : widths) {
             dashes.add("-".repeat(width));
         }
-        lines.add(1, dashes);
+        String divider = boxed ? "+-" + String.join("-+-", dashes) + "-+" : String.join("  ", dashes);
 
-        StringBuilder table = new StringBuilder();
+        List<String> table = new ArrayList<>();
         for (List<String> line : lines) {
-            StringBuilder text = new StringBuilder();
+            List<String> padded = new ArrayList<>();
             for (int i = 0; i < widths.length; i++) {
-                text.append(line.get(i)).append(" ".repeat(widths[i] - line.get(i).length() + 2));
+                padded.add(line.get(i) + " ".repeat(widths[i] - line.get(i).length()));
             }
-            table.append(text.toString().stripTrailing()).append(System.lineSeparator());
+            table.add(boxed ? "| " + String.join(" | ", padded) + " |"
+                    : String.join("  ", padded).stripTrailing());
         }
-        return table.toString();
+        table.add(1, divider);
+        if (boxed) {
+            table.add(0, divider);
+            table.add(divider);
+        }
+        return String.join(System.lineSeparator(), table) + System.lineSeparator();
     }
 
     private static List<String> toCells(List<String> values) {

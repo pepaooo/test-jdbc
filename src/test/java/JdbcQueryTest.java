@@ -255,4 +255,26 @@ class JdbcQueryTest {
         assertEquals(2, process.waitFor());
         assertTrue(output.contains("d\u00e9lete"), output);
     }
+
+    @Test
+    void formatsBoxedTable() {
+        String table = JdbcQuery.formatBoxed(List.of("ID", "NAME"),
+                List.of(List.of("1", "Anna"), Arrays.asList("200", null)));
+        assertEquals(String.join(System.lineSeparator(),
+                "+-----+------+",
+                "| ID  | NAME |",
+                "+-----+------+",
+                "| 1   | Anna |",
+                "| 200 | NULL |",
+                "+-----+------+", ""), table);
+    }
+
+    @Test
+    void findsTerminator() {
+        assertTrue(JdbcQuery.endsWithTerminator("select 1;"));
+        assertTrue(JdbcQuery.endsWithTerminator("select 1\nfrom dual; "));
+        for (String text : List.of("select 1", "select 1 -- a;", "select 'a;", "select 1; select 2", "")) {
+            assertFalse(JdbcQuery.endsWithTerminator(text), text);
+        }
+    }
 }
