@@ -1,7 +1,10 @@
 import java.io.Console;
+import java.io.FileDescriptor;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -19,15 +22,21 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Timer;
+import java.util.TimerTask;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
+import oracle.jdbc.OracleTypes;
 
 /** Runs read-only queries against an Oracle database from the command line. */
 public class JdbcQuery {
 
     private static final int MAX_CELL_WIDTH = 100;
 
-    private static final String CONNECT_TIMEOUT_MILLIS = "15000";
+    private static final int CONNECT_TIMEOUT_SECONDS = 15;
+
+    /** What Java leaves in an argument it could not decode with the server's locale. */
+    private static final char UNDECODABLE = '\ufffd';
 
     private static final String USAGE = String.join(System.lineSeparator(),
             "Usage: java -jar jdbc-query.jar (-e <sql> | -f <file>) [options]",
@@ -41,6 +50,9 @@ public class JdbcQuery {
 
     private static final Pattern QUERY_START =
             Pattern.compile("(SELECT|WITH)\\b.*", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+
+    private static final Pattern INLINE_PLSQL =
+            Pattern.compile("(FUNCTION|PROCEDURE)\\b.*", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
 
     /** The command line or configuration is wrong; nothing was sent to the database. */
     static class UsageException extends RuntimeException {
@@ -58,7 +70,13 @@ public class JdbcQuery {
     }
 
     public static void main(String[] args) {
-        System.exit(run(args, System.getenv(), JdbcQuery::promptForPassword, System.out, System.err));
+        System.exit(run(args, System.getenv(), JdbcQuery::promptForPassword,
+                utf8Stream(FileDescriptor.out), utf8Stream(FileDescriptor.err)));
+    }
+
+    /** Servers often have no locale set, which would turn accented text into question marks. */
+    private static PrintStream utf8Stream(FileDescriptor descriptor) {
+        return new PrintStream(new FileOutputStream(descriptor), true, StandardCharsets.UTF_8);
     }
 
     private static char[] promptForPassword() {
@@ -70,6 +88,12 @@ public class JdbcQuery {
     static int run(String[] args, Map<String, String> env, Supplier<char[]> passwordPrompt,
             PrintStream out, PrintStream err) {
         try {
+            for (String arg : args) {
+                if (arg.indexOf(UNDECODABLE) >= 0) {
+                    throw new UsageException("The server's locale cannot represent: " + arg
+                            + System.lineSeparator() + "Run: export LC_ALL=C.UTF-8");
+                }
+            }
             Options options = parseArgs(args);
             List<String> statements = readStatements(options);
             List<Object> params = new ArrayList<>();
@@ -80,19 +104,27 @@ public class JdbcQuery {
             Properties properties = new Properties();
             properties.setProperty("user", requireSetting(env, "DB_USER"));
             properties.setProperty("password", readPassword(env, passwordPrompt));
-            properties.setProperty("oracle.net.CONNECT_TIMEOUT", CONNECT_TIMEOUT_MILLIS);
+            properties.setProperty("oracle.net.CONNECT_TIMEOUT",
+                    String.valueOf(CONNECT_TIMEOUT_SECONDS * 1000));
+            // Covers a server that accepts the connection but never answers.
+            properties.setProperty("oracle.jdbc.loginTimeout", String.valueOf(CONNECT_TIMEOUT_SECONDS));
             try (Connection connection = DriverManager.getConnection(url, properties)) {
                 runReadOnly(connection, statements, params, options, out);
             }
             return 0;
         } catch (UsageException e) {
-            err.println(e.getMessage());
+            err.println(printable(e.getMessage()));
             err.println(USAGE);
             return 2;
         } catch (SQLException e) {
-            err.println(e.getMessage());
+            err.println(printable(String.valueOf(e.getMessage())));
             return 1;
         }
+    }
+
+    /** Removes control characters, which could drive the terminal, but keeps line breaks. */
+    private static String printable(String message) {
+        return message.replaceAll("[\\p{Cntrl}\\x{80}-\\x{9f}&&[^\\r\\n]]", " ");
     }
 
     private static List<String> readStatements(Options options) {
@@ -112,7 +144,7 @@ public class JdbcQuery {
         }
         for (String statement : statements) {
             if (!isQuery(statement)) {
-                throw new UsageException("Only SELECT and WITH queries are allowed: "
+                throw new UsageException("Only SELECT and WITH queries are allowed, without inline PL/SQL: "
                         + statement.lines().findFirst().orElse(""));
             }
         }
@@ -142,53 +174,126 @@ public class JdbcQuery {
         return new String(typed);
     }
 
-    private static void runReadOnly(Connection connection, List<String> statements,
+    static void runReadOnly(Connection connection, List<String> statements,
             List<Object> params, Options options, PrintStream out) throws SQLException {
         connection.setAutoCommit(false);
         try {
             try (Statement statement = connection.createStatement()) {
                 statement.execute("SET TRANSACTION READ ONLY");
             }
-            for (String sql : statements) {
-                runQuery(connection, sql, params, options, out);
+            for (int i = 0; i < statements.size(); i++) {
+                String label = statements.size() == 1 ? "" : "Query " + (i + 1);
+                if (!label.isEmpty()) {
+                    out.println(label);
+                }
+                try {
+                    runQuery(connection, statements.get(i), params, options, out);
+                } catch (SQLException e) {
+                    throw label.isEmpty() ? e : new SQLException(label + ": " + e.getMessage(), e);
+                }
             }
-        } finally {
-            // Oracle commits on close, so end the transaction explicitly.
-            connection.rollback();
+        } catch (SQLException e) {
+            try {
+                connection.rollback();
+            } catch (SQLException rollbackFailure) {
+                e.addSuppressed(rollbackFailure);
+            }
+            throw e;
+        }
+        // Oracle commits on close, so end the transaction explicitly.
+        connection.rollback();
+    }
+
+    /**
+     * Cancels a statement that runs past its limit. The driver's own query timeout does not
+     * cover fetching rows, so this one runs until closed. Repeats, as a cancel that arrives
+     * between two calls to the server has no effect.
+     */
+    private static class Deadline implements AutoCloseable {
+        private final Timer timer = new Timer("query-timeout", true);
+        private boolean expired;
+        private boolean closed;
+
+        Deadline(Statement statement, int seconds) {
+            if (seconds > 0) {
+                timer.schedule(new TimerTask() {
+                    @Override
+                    public void run() {
+                        expire(statement);
+                    }
+                }, seconds * 1000L, 500);
+            }
+        }
+
+        private synchronized void expire(Statement statement) {
+            if (!closed) {
+                expired = true;
+                try {
+                    statement.cancel();
+                } catch (SQLException e) {
+                    // the query fails or finishes on its own
+                }
+            }
+        }
+
+        synchronized boolean isExpired() {
+            return expired;
+        }
+
+        @Override
+        public synchronized void close() {
+            closed = true;
+            timer.cancel();
         }
     }
 
     private static void runQuery(Connection connection, String sql, List<Object> params,
             Options options, PrintStream out) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setQueryTimeout(options.timeoutSeconds);
-            for (int i = 0; i < params.size(); i++) {
-                statement.setObject(i + 1, params.get(i));
-            }
-            long start = System.nanoTime();
-            try (ResultSet result = statement.executeQuery()) {
-                long executed = System.nanoTime();
-                ResultSetMetaData metaData = result.getMetaData();
-                List<String> headers = new ArrayList<>();
-                for (int i = 1; i <= metaData.getColumnCount(); i++) {
-                    headers.add(metaData.getColumnLabel(i));
+        try (PreparedStatement statement = connection.prepareStatement(sql);
+                Deadline deadline = new Deadline(statement, options.timeoutSeconds)) {
+            try {
+                printResult(statement, params, options, deadline, out);
+            } catch (SQLException e) {
+                if (deadline.isExpired()) {
+                    throw new SQLException("Stopped after " + options.timeoutSeconds
+                            + " seconds; use --timeout to allow more", e);
                 }
-                List<List<String>> rows = new ArrayList<>();
-                boolean more = false;
-                while (!more && result.next()) {
-                    if (options.maxRows > 0 && rows.size() == options.maxRows) {
-                        more = true;
-                    } else {
-                        rows.add(readRow(result, metaData));
-                    }
-                }
-                long fetched = System.nanoTime();
-                out.print(formatTable(headers, rows));
-                out.printf("%d %s, execute %d ms, fetch %d ms%s%n%n",
-                        rows.size(), rows.size() == 1 ? "row" : "rows",
-                        (executed - start) / 1_000_000, (fetched - executed) / 1_000_000,
-                        more ? ", more available" : "");
+                throw e;
             }
+        }
+    }
+
+    private static void printResult(PreparedStatement statement, List<Object> params,
+            Options options, Deadline deadline, PrintStream out) throws SQLException {
+        for (int i = 0; i < params.size(); i++) {
+            statement.setObject(i + 1, params.get(i));
+        }
+        long start = System.nanoTime();
+        try (ResultSet result = statement.executeQuery()) {
+            long executed = System.nanoTime();
+            ResultSetMetaData metaData = result.getMetaData();
+            List<String> headers = new ArrayList<>();
+            for (int i = 1; i <= metaData.getColumnCount(); i++) {
+                headers.add(metaData.getColumnLabel(i));
+            }
+            List<List<String>> rows = new ArrayList<>();
+            boolean more = false;
+            while (!more && result.next()) {
+                if (deadline.isExpired()) {
+                    throw new SQLException("Timed out while fetching rows");
+                }
+                if (options.maxRows > 0 && rows.size() == options.maxRows) {
+                    more = true;
+                } else {
+                    rows.add(readRow(result, metaData));
+                }
+            }
+            long fetched = System.nanoTime();
+            out.print(formatTable(headers, rows));
+            out.printf("%d %s, execute %d ms, fetch %d ms%s%n%n",
+                    rows.size(), rows.size() == 1 ? "row" : "rows",
+                    (executed - start) / 1_000_000, (fetched - executed) / 1_000_000,
+                    more ? ", more available" : "");
         }
     }
 
@@ -196,13 +301,39 @@ public class JdbcQuery {
             throws SQLException {
         List<String> row = new ArrayList<>();
         for (int i = 1; i <= metaData.getColumnCount(); i++) {
-            if (metaData.getColumnType(i) == Types.BLOB) {
-                row.add(result.getObject(i) == null ? null : "<BLOB>");
-            } else {
+            if (hasTextForm(metaData.getColumnType(i))) {
                 row.add(result.getString(i));
+            } else {
+                row.add(isNull(result, i) ? null : "<" + metaData.getColumnTypeName(i) + ">");
             }
         }
         return row;
+    }
+
+    private static boolean hasTextForm(int type) {
+        switch (type) {
+            case Types.BLOB:
+            case Types.SQLXML:
+            case Types.STRUCT:
+            case Types.ARRAY:
+            case Types.REF:
+            case Types.REF_CURSOR:
+            case OracleTypes.CURSOR:
+            case OracleTypes.OPAQUE:
+            case OracleTypes.BFILE:
+                return false;
+            default:
+                return true;
+        }
+    }
+
+    private static boolean isNull(ResultSet result, int column) throws SQLException {
+        try {
+            return result.getObject(column) == null;
+        } catch (LinkageError e) {
+            // A value is there, but reading XML needs Oracle libraries that are not bundled.
+            return false;
+        }
     }
 
     static Options parseArgs(String[] args) {
@@ -327,7 +458,13 @@ public class JdbcQuery {
     }
 
     static boolean isQuery(String sql) {
-        return QUERY_START.matcher(skipBlanksAndComments(sql)).matches();
+        String query = skipBlanksAndComments(sql);
+        if (!QUERY_START.matcher(query).matches()) {
+            return false;
+        }
+        // WITH FUNCTION and WITH PROCEDURE run inline PL/SQL, which can change data.
+        boolean isWith = query.regionMatches(true, 0, "WITH", 0, 4);
+        return !isWith || !INLINE_PLSQL.matcher(skipBlanksAndComments(query.substring(4))).matches();
     }
 
     static String formatTable(List<String> headers, List<List<String>> rows) {
@@ -362,7 +499,7 @@ public class JdbcQuery {
     private static List<String> toCells(List<String> values) {
         List<String> cells = new ArrayList<>();
         for (String value : values) {
-            String cell = value == null ? "NULL" : value.replaceAll("\\r\\n|[\\r\\n\\t]", " ");
+            String cell = value == null ? "NULL" : value.replaceAll("\\r\\n|[\\p{Cntrl}\\x{80}-\\x{9f}]", " ");
             cells.add(cell.length() > MAX_CELL_WIDTH
                     ? cell.substring(0, MAX_CELL_WIDTH - 3) + "..." : cell);
         }

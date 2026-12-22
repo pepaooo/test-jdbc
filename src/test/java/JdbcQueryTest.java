@@ -2,15 +2,21 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeout;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.math.BigDecimal;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
 import java.sql.Date;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
@@ -190,5 +196,63 @@ class JdbcQueryTest {
                 () -> assertEquals(1, run(UNREACHABLE, "-e", "select 1 from dual")));
         assertErrContains("ORA-");
         assertFalse((out.toString() + err).contains("s3cret-pw"));
+    }
+
+    @Test
+    void silentServerExit1() throws IOException {
+        try (ServerSocket server = new ServerSocket(0)) {
+            Map<String, String> env = Map.of("DB_USER", "u", "DB_PASSWORD", "p",
+                    "DB_URL", "jdbc:oracle:thin:@//127.0.0.1:" + server.getLocalPort() + "/x");
+            assertEquals(1, assertTimeoutPreemptively(Duration.ofSeconds(25),
+                    () -> run(env, "-e", "select 1 from dual")));
+        }
+    }
+
+    @Test
+    void rejectsInlinePlSql() {
+        assertFalse(JdbcQuery.isQuery("with function f return number is begin return 1; end; select f from dual"));
+        assertFalse(JdbcQuery.isQuery("WITH /* c */ procedure p is begin null; end; select 1 from dual"));
+        assertTrue(JdbcQuery.isQuery("with functions as (select 1 a from dual) select a from functions"));
+    }
+
+    @Test
+    void removesControlCharacters() {
+        String table = JdbcQuery.formatTable(List.of("C"), List.of(List.of("a\u001b[2Jb\u0007c\u009bd")));
+        assertEquals("a [2Jb c d", table.split(System.lineSeparator())[2]);
+        assertEquals(2, run(UNREACHABLE, "-e", "delete \u001b[2J"));
+        assertFalse(err.toString().contains("\u001b"));
+    }
+
+    @Test
+    void rollbackFailureDoesNotHideTheCause() {
+        Connection broken = (Connection) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[] {Connection.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("setAutoCommit")) {
+                        return null;
+                    }
+                    throw new SQLException(method.getName().equals("rollback") ? "closed" : "real cause");
+                });
+        SQLException e = assertThrows(SQLException.class, () -> JdbcQuery.runReadOnly(broken,
+                List.of("select 1 from dual"), List.of(), new JdbcQuery.Options(), new PrintStream(out)));
+        assertEquals("real cause", e.getMessage());
+    }
+
+    @Test
+    void rejectsArgumentsDamagedByTheLocale() {
+        assertEquals(2, run(UNREACHABLE, "-e", "select '\ufffd' from dual"));
+        assertErrContains("LC_ALL");
+    }
+
+    @Test
+    void printsUtf8WithoutALocale() throws Exception {
+        Path file = Files.writeString(dir.resolve("q.sql"), "d\u00e9lete");
+        ProcessBuilder builder = new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", "target/classes", "JdbcQuery", "-f", file.toString());
+        builder.environment().put("LC_ALL", "C");
+        Process process = builder.redirectErrorStream(true).start();
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertEquals(2, process.waitFor());
+        assertTrue(output.contains("d\u00e9lete"), output);
     }
 }

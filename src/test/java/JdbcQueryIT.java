@@ -1,5 +1,6 @@
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayOutputStream;
@@ -11,6 +12,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -128,5 +130,39 @@ class JdbcQueryIT {
     @Test
     void printsBlobPlaceholder() {
         assertPrints("<BLOB>", "-e", "select to_blob(hextoraw('00ff')) b from dual");
+    }
+
+    @Test
+    void printsPlaceholdersForTypesWithoutText() {
+        assertPrints("XMLTYPE>", "-e", "select xmltype('<a/>') x, 'shown' s from dual");
+        assertPrints("ODCINUMBERLIST>", "-e", "select sys.odcinumberlist(1, 2) l from dual");
+        assertPrints("<", "-e", "select cursor(select 1 from dual) c from dual");
+        out.reset();
+        assertPrints("NULL", "-e", "select (select xmltype('<a/>') from dual where 1 = 0) x from dual");
+    }
+
+    @Test
+    void timeoutStopsExecute() {
+        assertTimesOut("select count(*) from all_objects a, all_objects b, all_objects c");
+    }
+
+    @Test
+    void timeoutStopsFetch() {
+        assertTimesOut("select level n from dual connect by level <= 100 union all "
+                + "select count(*) from all_objects a, all_objects b, all_objects c");
+    }
+
+    private void assertTimesOut(String sql) {
+        int exit = assertTimeoutPreemptively(Duration.ofSeconds(15),
+                () -> run("-e", sql, "--max-rows", "0", "--timeout", "2"));
+        assertEquals(1, exit);
+        assertTrue(err.toString().contains("--timeout"), err.toString());
+    }
+
+    @Test
+    void namesTheFailingQuery() {
+        assertEquals(1, run("-e", "select 1 a from dual;\nselect * from missing_table"));
+        assertTrue(out.toString().contains("Query 1"), out.toString());
+        assertTrue(err.toString().contains("Query 2"), err.toString());
     }
 }
