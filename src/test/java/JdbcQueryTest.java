@@ -1,5 +1,6 @@
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
@@ -53,12 +54,11 @@ class JdbcQueryTest {
 
     @ParameterizedTest
     @ValueSource(strings = {
-        "", "-e|select 1|-f|q.sql", "-e|select 1|--nope", "-e", "-e|select 1|--param",
+        "-e|select 1|-f|q.sql", "-e|select 1|--nope", "-e", "-e|select 1|--param",
         "-e|select 1|--max-rows|-1", "-e|select 1|--max-rows|x", "-e|select 1|--timeout|-1"
     })
     void rejectsBadUsage(String args) {
-        String[] split = args.isEmpty() ? new String[0] : args.split("\\|");
-        assertThrows(JdbcQuery.UsageException.class, () -> parse(split));
+        assertThrows(JdbcQuery.UsageException.class, () -> parse(args.split("\\|")));
     }
 
     @Test
@@ -140,7 +140,8 @@ class JdbcQueryTest {
     private final ByteArrayOutputStream err = new ByteArrayOutputStream();
 
     private int run(Map<String, String> env, String... args) {
-        return JdbcQuery.run(args, env, () -> null, new PrintStream(out), new PrintStream(err));
+        return JdbcQuery.run(args, env, () -> null, new PrintStream(out), new PrintStream(err),
+                () -> null);
     }
 
     private void assertErrContains(String text) {
@@ -248,7 +249,7 @@ class JdbcQueryTest {
         Path file = Files.writeString(dir.resolve("q.sql"), "d\u00e9lete");
         ProcessBuilder builder = new ProcessBuilder(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-cp", "target/classes", "JdbcQuery", "-f", file.toString());
+                "-cp", System.getProperty("java.class.path"), "JdbcQuery", "-f", file.toString());
         builder.environment().put("LC_ALL", "C");
         Process process = builder.redirectErrorStream(true).start();
         String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
@@ -276,5 +277,27 @@ class JdbcQueryTest {
         for (String text : List.of("select 1", "select 1 -- a;", "select 'a;", "select 1; select 2", "")) {
             assertFalse(JdbcQuery.endsWithTerminator(text), text);
         }
+    }
+
+    @Test
+    void paramNeedsAQuery() {
+        assertEquals(2, run(UNREACHABLE, "--param", "a"));
+        assertErrContains("--param");
+        assertErrContains("-e");
+    }
+
+    @Test
+    void optionsAloneOpenThePrompt() {
+        JdbcQuery.Options options = parse("--max-rows", "5");
+        assertNull(options.sql);
+        assertNull(options.file);
+        assertEquals(5, options.maxRows);
+    }
+
+    @Test
+    void noTerminalExit2() {
+        assertEquals(2, run(UNREACHABLE));
+        assertErrContains("terminal");
+        assertErrContains("Usage:");
     }
 }

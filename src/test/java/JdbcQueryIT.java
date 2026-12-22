@@ -71,7 +71,8 @@ class JdbcQueryIT {
     private int run(String... args) {
         Map<String, String> env = Map.of("DB_URL", ORACLE.getJdbcUrl(),
                 "DB_USER", ORACLE.getUsername(), "DB_PASSWORD", ORACLE.getPassword());
-        return JdbcQuery.run(args, env, () -> null, new PrintStream(out), new PrintStream(err));
+        return JdbcQuery.run(args, env, () -> null, new PrintStream(out), new PrintStream(err),
+                () -> null);
     }
 
     private void assertPrints(String text, String... args) {

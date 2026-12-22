@@ -39,7 +39,8 @@ public class JdbcQuery {
     private static final char UNDECODABLE = '\ufffd';
 
     private static final String USAGE = String.join(System.lineSeparator(),
-            "Usage: java -jar jdbc-query.jar (-e <sql> | -f <file>) [options]",
+            "Usage: java -jar jdbc-query.jar [-e <sql> | -f <file>] [options]",
+            "Without -e or -f, opens a prompt.",
             "  -e <sql>          query to run",
             "  -f <file>         file of queries, each ending with ; at the end of a line",
             "  --param <value>   value for the next ?, repeatable; prefix with int:, dec:,",
@@ -72,7 +73,7 @@ public class JdbcQuery {
 
     public static void main(String[] args) {
         System.exit(run(args, System.getenv(), JdbcQuery::promptForPassword,
-                utf8Stream(FileDescriptor.out), utf8Stream(FileDescriptor.err)));
+                utf8Stream(FileDescriptor.out), utf8Stream(FileDescriptor.err), JlineInput::open));
     }
 
     /** Servers often have no locale set, which would turn accented text into question marks. */
@@ -85,9 +86,9 @@ public class JdbcQuery {
         return console == null ? null : console.readPassword("Password: ");
     }
 
-    /** Runs the tool and returns its exit code. The prompt returns null if there is no terminal. */
+    /** Runs the tool and returns its exit code. Both suppliers return null if there is no terminal. */
     static int run(String[] args, Map<String, String> env, Supplier<char[]> passwordPrompt,
-            PrintStream out, PrintStream err) {
+            PrintStream out, PrintStream err, Supplier<Shell.Input> terminal) {
         try {
             for (String arg : args) {
                 if (arg.indexOf(UNDECODABLE) >= 0) {
@@ -96,20 +97,15 @@ public class JdbcQuery {
                 }
             }
             Options options = parseArgs(args);
+            if (options.sql == null && options.file == null) {
+                return runShell(options, env, out, err, terminal);
+            }
             List<String> statements = readStatements(options);
             List<Object> params = new ArrayList<>();
             for (String raw : options.params) {
                 params.add(parseParam(raw));
             }
-            String url = requireSetting(env, "DB_URL");
-            Properties properties = new Properties();
-            properties.setProperty("user", requireSetting(env, "DB_USER"));
-            properties.setProperty("password", readPassword(env, passwordPrompt));
-            properties.setProperty("oracle.net.CONNECT_TIMEOUT",
-                    String.valueOf(CONNECT_TIMEOUT_SECONDS * 1000));
-            // Covers a server that accepts the connection but never answers.
-            properties.setProperty("oracle.jdbc.loginTimeout", String.valueOf(CONNECT_TIMEOUT_SECONDS));
-            try (Connection connection = DriverManager.getConnection(url, properties)) {
+            try (Connection connection = connect(env, passwordPrompt)) {
                 runReadOnly(connection, statements, params, options, out);
             }
             return 0;
@@ -123,8 +119,33 @@ public class JdbcQuery {
         }
     }
 
+    private static int runShell(Options options, Map<String, String> env, PrintStream out,
+            PrintStream err, Supplier<Shell.Input> terminal) throws SQLException {
+        try (Shell.Input input = terminal.get()) {
+            if (input == null) {
+                throw new UsageException("The prompt needs a full terminal. If you are in one,"
+                        + " run: export TERM=xterm. Otherwise use -e or -f");
+            }
+            try (Connection connection = connect(env, input::readPassword)) {
+                return new Shell(connection, options, input, out, err).run();
+            }
+        }
+    }
+
+    private static Connection connect(Map<String, String> env, Supplier<char[]> passwordPrompt)
+            throws SQLException {
+        String url = requireSetting(env, "DB_URL");
+        Properties properties = new Properties();
+        properties.setProperty("user", requireSetting(env, "DB_USER"));
+        properties.setProperty("password", readPassword(env, passwordPrompt));
+        properties.setProperty("oracle.net.CONNECT_TIMEOUT", String.valueOf(CONNECT_TIMEOUT_SECONDS * 1000));
+        // Covers a server that accepts the connection but never answers.
+        properties.setProperty("oracle.jdbc.loginTimeout", String.valueOf(CONNECT_TIMEOUT_SECONDS));
+        return DriverManager.getConnection(url, properties);
+    }
+
     /** Removes control characters, which could drive the terminal, but keeps line breaks. */
-    private static String printable(String message) {
+    static String printable(String message) {
         return message.replaceAll("[\\p{Cntrl}\\x{80}-\\x{9f}&&[^\\r\\n]]", " ");
     }
 
@@ -139,18 +160,24 @@ public class JdbcQuery {
                 throw new UsageException("Cannot read " + source + " as UTF-8 text: " + e);
             }
         }
-        List<String> statements = splitStatements(text);
+        List<String> statements = parseQueries(text);
         if (statements.isEmpty()) {
             throw new UsageException("No query found in " + source);
         }
+        if (statements.size() > 1 && !options.params.isEmpty()) {
+            throw new UsageException("--param works only with a single query");
+        }
+        return statements;
+    }
+
+    /** Splits the text into statements, and refuses it all if any is not a query. */
+    static List<String> parseQueries(String text) {
+        List<String> statements = splitStatements(text);
         for (String statement : statements) {
             if (!isQuery(statement)) {
                 throw new UsageException("Only SELECT and WITH queries are allowed, without inline PL/SQL: "
                         + statement.lines().findFirst().orElse(""));
             }
-        }
-        if (statements.size() > 1 && !options.params.isEmpty()) {
-            throw new UsageException("--param works only with a single query");
         }
         return statements;
     }
@@ -406,8 +433,11 @@ public class JdbcQuery {
                     options.timeoutSeconds = parseCount(name, value);
             }
         }
-        if ((options.sql == null) == (options.file == null)) {
-            throw new UsageException("Give either -e or -f");
+        if (options.sql != null && options.file != null) {
+            throw new UsageException("Give either -e or -f, not both");
+        }
+        if (options.sql == null && options.file == null && !options.params.isEmpty()) {
+            throw new UsageException("--param needs a query given with -e or -f");
         }
         return options;
     }
