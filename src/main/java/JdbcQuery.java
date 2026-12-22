@@ -35,6 +35,12 @@ public class JdbcQuery {
 
     private static final int CONNECT_TIMEOUT_SECONDS = 15;
 
+    /** How long the server may take to confirm that a query was stopped. */
+    private static final int STOP_GRACE_SECONDS = 10;
+
+    /** What shells report for a program ended with Ctrl-C. */
+    private static final int EXIT_ABANDONED = 130;
+
     /** What Java leaves in an argument it could not decode with the server's locale. */
     private static final char UNDECODABLE = '\ufffd';
 
@@ -62,6 +68,10 @@ public class JdbcQuery {
         }
     }
 
+    /** The user gave up at the password prompt. */
+    private static class AbandonedException extends RuntimeException {
+    }
+
     static class Options {
         String sql;
         Path file;
@@ -69,6 +79,7 @@ public class JdbcQuery {
         int maxRows = 100;
         int timeoutSeconds = 60;
         boolean boxed;
+        boolean printEmpty = true;
     }
 
     public static void main(String[] args) {
@@ -105,7 +116,7 @@ public class JdbcQuery {
             for (String raw : options.params) {
                 params.add(parseParam(raw));
             }
-            try (Connection connection = connect(env, passwordPrompt)) {
+            try (Connection connection = connect(env, passwordPrompt, options)) {
                 runReadOnly(connection, statements, params, options, out);
             }
             return 0;
@@ -113,6 +124,8 @@ public class JdbcQuery {
             err.println(printable(e.getMessage()));
             err.println(USAGE);
             return 2;
+        } catch (AbandonedException e) {
+            return EXIT_ABANDONED;
         } catch (SQLException e) {
             err.println(printable(String.valueOf(e.getMessage())));
             return 1;
@@ -126,14 +139,25 @@ public class JdbcQuery {
                 throw new UsageException("The prompt needs a full terminal. If you are in one,"
                         + " run: export TERM=xterm. Otherwise use -e or -f");
             }
-            try (Connection connection = connect(env, input::readPassword)) {
-                return new Shell(connection, options, input, out, err).run();
+            Supplier<char[]> passwordPrompt = () -> {
+                char[] typed = input.readPassword();
+                if (typed == null) {
+                    throw new AbandonedException();
+                }
+                return typed;
+            };
+            Runnable forceQuit = () -> {
+                input.close();
+                Runtime.getRuntime().halt(1);
+            };
+            try (Connection connection = connect(env, passwordPrompt, options)) {
+                return new Shell(connection, options, input, out, err, forceQuit).run();
             }
         }
     }
 
-    private static Connection connect(Map<String, String> env, Supplier<char[]> passwordPrompt)
-            throws SQLException {
+    private static Connection connect(Map<String, String> env, Supplier<char[]> passwordPrompt,
+            Options options) throws SQLException {
         String url = requireSetting(env, "DB_URL");
         Properties properties = new Properties();
         properties.setProperty("user", requireSetting(env, "DB_USER"));
@@ -141,7 +165,13 @@ public class JdbcQuery {
         properties.setProperty("oracle.net.CONNECT_TIMEOUT", String.valueOf(CONNECT_TIMEOUT_SECONDS * 1000));
         // Covers a server that accepts the connection but never answers.
         properties.setProperty("oracle.jdbc.loginTimeout", String.valueOf(CONNECT_TIMEOUT_SECONDS));
-        return DriverManager.getConnection(url, properties);
+        Connection connection = DriverManager.getConnection(url, properties);
+        if (options.timeoutSeconds > 0) {
+            // Stopping a query needs an answer from the server, which a dropped link never gives.
+            connection.setNetworkTimeout(Runnable::run,
+                    (int) Math.min(Integer.MAX_VALUE, (options.timeoutSeconds + STOP_GRACE_SECONDS) * 1000L));
+        }
+        return connection;
     }
 
     /** Removes control characters, which could drive the terminal, but keeps line breaks. */
@@ -207,8 +237,10 @@ public class JdbcQuery {
         runReadOnly(connection, statements, params, options, new Cancellation(), out);
     }
 
-    static void runReadOnly(Connection connection, List<String> statements, List<Object> params,
+    /** Returns the number of rows printed. */
+    static int runReadOnly(Connection connection, List<String> statements, List<Object> params,
             Options options, Cancellation cancellation, PrintStream out) throws SQLException {
+        int rows = 0;
         connection.setAutoCommit(false);
         try {
             try (Statement statement = connection.createStatement()) {
@@ -220,7 +252,7 @@ public class JdbcQuery {
                     out.println(label);
                 }
                 try {
-                    runQuery(connection, statements.get(i), params, options, cancellation, out);
+                    rows += runQuery(connection, statements.get(i), params, options, cancellation, out);
                 } catch (SQLException e) {
                     throw label.isEmpty() ? e : new SQLException(label + ": " + e.getMessage(), e);
                 }
@@ -235,6 +267,7 @@ public class JdbcQuery {
         }
         // Oracle commits on close, so end the transaction explicitly.
         connection.rollback();
+        return rows;
     }
 
     /** Lets another thread stop the running query. Does nothing when no query is running. */
@@ -310,13 +343,13 @@ public class JdbcQuery {
         }
     }
 
-    private static void runQuery(Connection connection, String sql, List<Object> params,
+    private static int runQuery(Connection connection, String sql, List<Object> params,
             Options options, Cancellation cancellation, PrintStream out) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(sql);
                 Deadline deadline = new Deadline(statement, options.timeoutSeconds)) {
             cancellation.start(statement);
             try {
-                printResult(statement, params, options, deadline, cancellation, out);
+                return printResult(statement, params, options, deadline, cancellation, out);
             } catch (SQLException e) {
                 if (cancellation.isCancelled()) {
                     throw new SQLException("Cancelled", e);
@@ -332,7 +365,7 @@ public class JdbcQuery {
         }
     }
 
-    private static void printResult(PreparedStatement statement, List<Object> params,
+    private static int printResult(PreparedStatement statement, List<Object> params,
             Options options, Deadline deadline, Cancellation cancellation, PrintStream out) throws SQLException {
         for (int i = 0; i < params.size(); i++) {
             statement.setObject(i + 1, params.get(i));
@@ -358,11 +391,20 @@ public class JdbcQuery {
                 }
             }
             long fetched = System.nanoTime();
-            out.print(options.boxed ? formatBoxed(headers, rows) : formatTable(headers, rows));
+            if (rows.isEmpty() && !options.printEmpty) {
+                return 0;
+            }
+            for (String line : format(headers, rows, options.boxed)) {
+                if (cancellation.isCancelled()) {
+                    throw new SQLException("Stopped while printing");
+                }
+                out.println(line);
+            }
             out.printf("%d %s, execute %d ms, fetch %d ms%s%n%n",
                     rows.size(), rows.size() == 1 ? "row" : "rows",
                     (executed - start) / 1_000_000, (fetched - executed) / 1_000_000,
                     more ? ", more available" : "");
+            return rows.size();
         }
     }
 
@@ -555,14 +597,18 @@ public class JdbcQuery {
     }
 
     static String formatTable(List<String> headers, List<List<String>> rows) {
-        return format(headers, rows, false);
+        return joinLines(format(headers, rows, false));
     }
 
     static String formatBoxed(List<String> headers, List<List<String>> rows) {
-        return format(headers, rows, true);
+        return joinLines(format(headers, rows, true));
     }
 
-    private static String format(List<String> headers, List<List<String>> rows, boolean boxed) {
+    private static String joinLines(List<String> lines) {
+        return String.join(System.lineSeparator(), lines) + System.lineSeparator();
+    }
+
+    private static List<String> format(List<String> headers, List<List<String>> rows, boolean boxed) {
         List<List<String>> lines = new ArrayList<>();
         lines.add(toCells(headers));
         for (List<String> row : rows) {
@@ -594,7 +640,7 @@ public class JdbcQuery {
             table.add(0, divider);
             table.add(divider);
         }
-        return String.join(System.lineSeparator(), table) + System.lineSeparator();
+        return table;
     }
 
     private static List<String> toCells(List<String> values) {

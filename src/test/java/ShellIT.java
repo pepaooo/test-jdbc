@@ -1,17 +1,23 @@
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.PrintStream;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.junit.jupiter.Container;
@@ -26,10 +32,15 @@ class ShellIT {
 
     private final ByteArrayOutputStream out = new ByteArrayOutputStream();
     private final ByteArrayOutputStream err = new ByteArrayOutputStream();
+    private volatile boolean forcedQuit;
+
+    private static final String LONG_QUERY =
+            "select count(*) from all_objects a, all_objects b, all_objects c";
 
     /** Replays typed text; runs any Runnable it finds before going on to the next text. */
     private static class ScriptedInput implements Shell.Input {
         private final Deque<Object> steps;
+        private volatile Runnable interrupt;
 
         ScriptedInput(Object... steps) {
             this.steps = new ArrayDeque<>(List.of(steps));
@@ -50,6 +61,18 @@ class ShellIT {
 
         @Override
         public void onInterrupt(Runnable action) {
+            interrupt = action;
+        }
+
+        /** A step that presses Ctrl-C the given number of times once the next query is running. */
+        ScriptedInput pressLater(int times) {
+            steps.addFirst((Runnable) () -> new Thread(() -> {
+                for (int i = 0; i < times; i++) {
+                    pause(1000);
+                    interrupt.run();
+                }
+            }).start());
+            return this;
         }
 
         @Override
@@ -81,10 +104,22 @@ class ShellIT {
         Thread.sleep(4000);
     }
 
+    private static void pause(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private int runOn(Connection connection, ScriptedInput input) throws SQLException {
+        return new Shell(connection, new JdbcQuery.Options(), input, new PrintStream(out),
+                new PrintStream(err), () -> forcedQuit = true).run();
+    }
+
     private int runAs(String user, Object... steps) throws SQLException {
         try (Connection connection = connectAs(user)) {
-            return new Shell(connection, new JdbcQuery.Options(), new ScriptedInput(steps),
-                    new PrintStream(out), new PrintStream(err)).run();
+            return runOn(connection, new ScriptedInput(steps));
         }
     }
 
@@ -98,7 +133,7 @@ class ShellIT {
 
     @Test
     void quits() throws SQLException {
-        for (String quit : List.of("!quit", "quit", "exit;")) {
+        for (String quit : List.of("!quit", "!quit;", "quit", "exit;")) {
             assertEquals(0, run(quit, "select 'after' a from dual;"));
         }
         assertEquals(0, run());
@@ -108,7 +143,7 @@ class ShellIT {
 
     @Test
     void listsOwnTables() throws SQLException {
-        assertEquals(0, run("!tables", "!quit"));
+        assertEquals(0, run("!tables;", "!quit"));
         assertContains(out, "| TEST  | T    | TABLE |");
     }
 
@@ -155,22 +190,138 @@ class ShellIT {
 
     @Test
     void lostConnectionExit1() throws SQLException {
-        try (Connection connection = connectAs(ORACLE.getUsername());
-                Statement statement = connection.createStatement()) {
-            String sid;
-            try (ResultSet result = statement.executeQuery("select sys_context('userenv', 'sid') from dual")) {
-                result.next();
-                sid = result.getString(1);
+        Connection connection = connectAs(ORACLE.getUsername());
+        String sid;
+        try (Statement statement = connection.createStatement();
+                ResultSet result = statement.executeQuery("select sys_context('userenv', 'sid') from dual")) {
+            result.next();
+            sid = result.getString(1);
+        }
+        Runnable kill = () -> killSession(sid);
+        assertEquals(1, runOn(connection, new ScriptedInput(
+                "select 1 from dual;", kill, "select 'after' a from dual;", "!quit")));
+        assertContains(err, "Connection lost");
+    }
+
+    /** Passes traffic to Oracle until told to drop it silently, as some firewalls do. */
+    private static class Proxy implements AutoCloseable {
+        private final ServerSocket server = new ServerSocket(0);
+        private volatile boolean dropping;
+
+        Proxy() throws IOException {
+            start(() -> {
+                Socket client = server.accept();
+                Socket oracle = new Socket(ORACLE.getHost(), ORACLE.getMappedPort(1521));
+                start(() -> copy(client, oracle));
+                start(() -> copy(oracle, client));
+            });
+        }
+
+        private interface Task {
+            void run() throws IOException;
+        }
+
+        private static void start(Task task) {
+            Thread thread = new Thread(() -> {
+                try {
+                    task.run();
+                } catch (IOException e) {
+                    // the test is over
+                }
+            });
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        private void copy(Socket from, Socket to) throws IOException {
+            byte[] buffer = new byte[8192];
+            for (int n = from.getInputStream().read(buffer); n >= 0; n = from.getInputStream().read(buffer)) {
+                if (!dropping) {
+                    to.getOutputStream().write(buffer, 0, n);
+                }
             }
-            Runnable kill = () -> killSession(sid);
-            int exit = new Shell(connection, new JdbcQuery.Options(),
-                    new ScriptedInput("select 1 from dual;", kill, "select 'after' a from dual;", "!quit"),
-                    new PrintStream(out), new PrintStream(err)).run();
+        }
+
+        String url() {
+            return "jdbc:oracle:thin:@//localhost:" + server.getLocalPort() + "/" + ORACLE.getDatabaseName();
+        }
+
+        @Override
+        public void close() throws IOException {
+            server.close();
+        }
+    }
+
+    private void assertEndsOnDroppedLink(int exit, String typed) throws Exception {
+        try (Proxy proxy = new Proxy()) {
+            Connection connection = DriverManager.getConnection(
+                    proxy.url(), ORACLE.getUsername(), ORACLE.getPassword());
+            Runnable drop = () -> proxy.dropping = true;
+            assertEquals(exit, assertTimeoutPreemptively(Duration.ofSeconds(12), () -> {
+                try (connection) {
+                    return runOn(connection, new ScriptedInput("select 1 from dual;", drop, typed));
+                }
+            }));
+        }
+    }
+
+    @Test
+    void queryOnDroppedLinkExit1() throws Exception {
+        assertEndsOnDroppedLink(1, "select 2 from dual;");
+        assertContains(err, "Connection lost");
+    }
+
+    @Test
+    void quitOnDroppedLinkEnds() throws Exception {
+        assertEndsOnDroppedLink(0, "!quit");
+    }
+
+    @Test
+    void timeoutEndsQueryWhenLinkDropsMidway() throws Exception {
+        try (Proxy proxy = new Proxy()) {
+            new Thread(() -> {
+                pause(3000);
+                proxy.dropping = true;
+            }).start();
+            int exit = assertTimeoutPreemptively(Duration.ofSeconds(25), () -> JdbcQuery.run(
+                    new String[] {"-e", LONG_QUERY, "--timeout", "4"},
+                    Map.of("DB_URL", proxy.url(), "DB_USER", ORACLE.getUsername(),
+                            "DB_PASSWORD", ORACLE.getPassword()),
+                    () -> null, new PrintStream(out), new PrintStream(err), () -> null));
             assertEquals(1, exit);
-            assertContains(err, "Connection lost");
-        } catch (SQLException e) {
-            // closing a killed connection may fail
-            assertContains(err, "Connection lost");
+        }
+    }
+
+    @Test
+    void interruptCancelsAndKeepsThePrompt() throws SQLException {
+        try (Connection connection = connectAs(ORACLE.getUsername())) {
+            assertEquals(0, runOn(connection, new ScriptedInput(
+                    LONG_QUERY + ";", "select 'alive' a from dual;", "!quit").pressLater(1)));
+        }
+        assertContains(err, "Cancelled");
+        assertContains(out, "alive");
+        assertFalse(forcedQuit);
+    }
+
+    @Test
+    void secondInterruptForcesQuit() throws Exception {
+        try (Proxy proxy = new Proxy()) {
+            Connection connection = DriverManager.getConnection(
+                    proxy.url(), ORACLE.getUsername(), ORACLE.getPassword());
+            ScriptedInput input = new ScriptedInput(LONG_QUERY + ";").pressLater(2);
+            Thread shell = new Thread(() -> {
+                try {
+                    runOn(connection, input);
+                } catch (SQLException e) {
+                    // aborted below
+                }
+            });
+            shell.start();
+            pause(700);
+            proxy.dropping = true;
+            pause(2500);
+            assertTrue(forcedQuit, "out: " + out + "\nerr: " + err);
+            connection.abort(Runnable::run);
         }
     }
 

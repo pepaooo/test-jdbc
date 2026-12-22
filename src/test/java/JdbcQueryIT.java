@@ -195,4 +195,28 @@ class JdbcQueryIT {
             assertTrue(out.toString().contains("1 row,"), out.toString());
         }
     }
+
+    @Test
+    void cancelStopsPrinting() throws SQLException {
+        JdbcQuery.Cancellation cancellation = new JdbcQuery.Cancellation();
+        PrintStream cancelsOnFirstLine = new PrintStream(out) {
+            @Override
+            public void write(byte[] bytes, int offset, int length) {
+                super.write(bytes, offset, length);
+                cancellation.cancel();
+            }
+        };
+        JdbcQuery.Options options = new JdbcQuery.Options();
+        options.maxRows = 0;
+        try (Connection connection = DriverManager.getConnection(
+                ORACLE.getJdbcUrl(), ORACLE.getUsername(), ORACLE.getPassword())) {
+            String sql = "select level n from dual connect by level <= 5000";
+            SQLException e = assertThrows(SQLException.class, () -> JdbcQuery.runReadOnly(connection,
+                    List.of(sql), List.of(), options, cancellation, cancelsOnFirstLine));
+            assertEquals("Cancelled", e.getMessage());
+            assertFalse(out.toString().contains("5000"));
+            JdbcQuery.runReadOnly(connection, List.of(sql), List.of(), options, new PrintStream(out));
+            assertTrue(out.toString().contains("5000"));
+        }
+    }
 }

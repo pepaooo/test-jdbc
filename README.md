@@ -58,8 +58,9 @@ sql> !quit
 | `!quit`, `quit`, `exit` or Ctrl-D | Leave |
 
 Queries can span lines and end with `;`. The up arrow brings back earlier ones, which
-are forgotten when you quit. Ctrl-C cancels a running query. `?` values work only with
-`-e`.
+are forgotten when you quit. Ctrl-C clears the line you are typing, or cancels a running
+query; press it again if the server doesn't answer, and the tool quits. `?` values work
+only with `-e`.
 
 ### One query or a file
 
@@ -73,7 +74,7 @@ You are prompted for the password. To run without a terminal, set `DB_PASSWORD`.
 | `-e <sql>` / `-f <file>` | What to run; without either, the prompt opens |
 | `--param <value>` | Value for the next `?`, repeatable, only with a single query |
 | `--max-rows <n>` | Rows to print per query; default 100, 0 for all |
-| `--timeout <sec>` | Time limit per query, fetching included; default 60, 0 for none |
+| `--timeout <sec>` | Time limit per query, fetching included; default 60, 0 for none. If the connection dies, the tool notices up to 10 seconds later, or never with 0 |
 
 Parameters are sent as text unless you add a prefix: `int:42`, `dec:1.50`,
 `date:2026-01-31`, or `str:` for text that starts with one of the others. Use the

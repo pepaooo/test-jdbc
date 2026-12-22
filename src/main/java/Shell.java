@@ -1,10 +1,9 @@
 import java.io.PrintStream;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
 /** The interactive prompt: reads commands and queries until the user quits. */
@@ -13,7 +12,7 @@ class Shell {
     private static final int VALIDITY_CHECK_SECONDS = 5;
 
     private static final Pattern QUIT =
-            Pattern.compile("!quit|(quit|exit)\\s*;?", Pattern.CASE_INSENSITIVE);
+            Pattern.compile("(!?quit|exit)\\s*;?", Pattern.CASE_INSENSITIVE);
 
     private static final String TABLES =
             "select owner, object_name name, object_type type from all_objects"
@@ -31,7 +30,7 @@ class Shell {
             "  !tables <schema>  list the tables and views of another schema",
             "  !help             show this help",
             "  !quit             leave (also quit, exit or Ctrl-D)",
-            "Ctrl-C cancels a running query. For ? values, use -e with --param instead.");
+            "Ctrl-C clears the line, or cancels a running query; twice quits. For ? values, use -e with --param instead.");
 
     /** Where the shell reads from. */
     interface Input extends AutoCloseable {
@@ -54,14 +53,18 @@ class Shell {
     private final Input input;
     private final PrintStream out;
     private final PrintStream err;
+    private final Runnable forceQuit;
     private final JdbcQuery.Cancellation cancellation = new JdbcQuery.Cancellation();
+    private final AtomicInteger interrupts = new AtomicInteger();
 
-    Shell(Connection connection, JdbcQuery.Options options, Input input, PrintStream out, PrintStream err) {
+    Shell(Connection connection, JdbcQuery.Options options, Input input, PrintStream out,
+            PrintStream err, Runnable forceQuit) {
         this.connection = connection;
         this.options = options;
         this.input = input;
         this.out = out;
         this.err = err;
+        this.forceQuit = forceQuit;
     }
 
     /** Whether the text can run as it is, rather than needing more lines. */
@@ -74,12 +77,21 @@ class Shell {
     /** Runs until the user quits, and returns the exit code. */
     int run() throws SQLException {
         options.boxed = true;
-        input.onInterrupt(cancellation::cancel);
+        input.onInterrupt(this::interrupt);
         out.println("Connected as " + connection.getMetaData().getUserName() + ". Type !help for help.");
         while (true) {
             String typed = input.readStatement();
             if (typed == null || QUIT.matcher(typed.strip()).matches()) {
+                // On a dead link this gives up after a few seconds; closing alone would hang.
+                connection.isValid(VALIDITY_CHECK_SECONDS);
                 return 0;
+            }
+            if (typed.isBlank()) {
+                continue;
+            }
+            interrupts.set(0);
+            if (!connection.isValid(VALIDITY_CHECK_SECONDS)) {
+                return reportLostConnection();
             }
             try {
                 execute(typed.strip());
@@ -88,10 +100,24 @@ class Shell {
             } catch (SQLException e) {
                 err.println(JdbcQuery.printable(String.valueOf(e.getMessage())));
                 if (!connection.isValid(VALIDITY_CHECK_SECONDS)) {
-                    err.println("Connection lost. Start again to reconnect.");
-                    return 1;
+                    return reportLostConnection();
                 }
             }
+        }
+    }
+
+    private int reportLostConnection() {
+        err.println("Connection lost. Start again to reconnect.");
+        return 1;
+    }
+
+    /** Cancels at the first Ctrl-C. The second leaves, as the server may never answer the first. */
+    private void interrupt() {
+        if (interrupts.incrementAndGet() == 1) {
+            err.println(" Cancelling. Press Ctrl-C again to quit.");
+            cancellation.cancel();
+        } else {
+            forceQuit.run();
         }
     }
 
@@ -102,19 +128,19 @@ class Shell {
             }
             return;
         }
-        String[] words = typed.split("\\s+", 2);
+        String command = typed.replaceAll("\\s*;$", "");
+        String[] words = command.split("\\s+", 2);
         if (words[0].equalsIgnoreCase("!tables")) {
             listTables(words.length == 1 ? connection.getSchema() : toSchemaName(words[1]));
-        } else if (typed.equalsIgnoreCase("!help")) {
+        } else if (command.equalsIgnoreCase("!help")) {
             out.println(HELP);
         } else {
-            throw new JdbcQuery.UsageException("Unknown command: " + typed + ". Type !help for help.");
+            throw new JdbcQuery.UsageException("Unknown command: " + command + ". Type !help for help.");
         }
     }
 
     /** Applies Oracle's rule: names are upper case unless quoted. */
-    private static String toSchemaName(String typed) {
-        String name = typed.replaceAll("\\s*;$", "");
+    private static String toSchemaName(String name) {
         boolean quoted = name.length() > 2 && name.startsWith("\"") && name.endsWith("\"");
         return quoted ? name.substring(1, name.length() - 1) : name.toUpperCase(Locale.ROOT);
     }
@@ -124,26 +150,15 @@ class Shell {
         allRows.boxed = true;
         allRows.maxRows = 0;
         allRows.timeoutSeconds = options.timeoutSeconds;
-        if (hasTables(schema)) {
-            runQuery(TABLES, List.of(schema), allRows);
-        } else {
+        allRows.printEmpty = false;
+        if (runQuery(TABLES, List.of(schema), allRows) == 0) {
             out.println("No tables or views you can read in " + schema + ". Other schemas:");
             runQuery(SCHEMAS, List.of(), allRows);
         }
     }
 
-    private boolean hasTables(String schema) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(TABLES)) {
-            statement.setQueryTimeout(options.timeoutSeconds);
-            statement.setString(1, schema);
-            try (ResultSet result = statement.executeQuery()) {
-                return result.next();
-            }
-        }
-    }
-
-    private void runQuery(String sql, List<Object> params, JdbcQuery.Options queryOptions)
+    private int runQuery(String sql, List<Object> params, JdbcQuery.Options queryOptions)
             throws SQLException {
-        JdbcQuery.runReadOnly(connection, List.of(sql), params, queryOptions, cancellation, out);
+        return JdbcQuery.runReadOnly(connection, List.of(sql), params, queryOptions, cancellation, out);
     }
 }

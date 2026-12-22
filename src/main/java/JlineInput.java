@@ -31,7 +31,7 @@ class JlineInput implements Shell.Input {
     private final Terminal terminal;
     private final LineReader reader;
 
-    private JlineInput(Terminal terminal) {
+    JlineInput(Terminal terminal) {
         this.terminal = terminal;
         this.reader = LineReaderBuilder.builder()
                 .terminal(terminal)
@@ -41,6 +41,12 @@ class JlineInput implements Shell.Input {
                 .option(LineReader.Option.DISABLE_EVENT_EXPANSION, true)
                 .option(LineReader.Option.INSERT_TAB, true)
                 .build();
+        disableEditor(reader);
+    }
+
+    /** Ctrl-X Ctrl-E would write the typed text, even a password, to a temporary file. */
+    private static void disableEditor(LineReader reader) {
+        reader.getWidgets().put(LineReader.EDIT_AND_EXECUTE_COMMAND, () -> true);
     }
 
     /** Returns null if there is no usable terminal. */
@@ -108,6 +114,7 @@ class JlineInput implements Shell.Input {
                 .terminal(terminal)
                 .option(LineReader.Option.DISABLE_EVENT_EXPANSION, true)
                 .build();
+        disableEditor(passwordReader);
         try {
             return passwordReader.readLine("Password: ", (char) 0).toCharArray();
         } catch (UserInterruptException | EndOfFileException e) {
